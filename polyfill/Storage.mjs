@@ -2,36 +2,80 @@ import { $app } from "../lib/app.mjs";
 import { Lodash as _ } from "./Lodash.mjs";
 
 /**
- * Storage
+ * 跨平台持久化存储适配器。
+ * Cross-platform persistent storage adapter.
  *
- * @link https://developer.mozilla.org/zh-CN/docs/Web/API/Storage/setItem
- * @export
- * @class Storage
- * @typedef {Storage}
+ * 设计目标:
+ * Design goal:
+ * - 仿照 Web Storage (`Storage`) 接口设计
+ * - Modeled after Web Storage (`Storage`) interface
+ * - 统一 VPN App 脚本环境中的持久化读写接口
+ * - Unify persistence APIs across VPN app script environments
+ *
+ * 支持后端:
+ * Supported backends:
+ * - Surge/Loon/Stash/Egern/Shadowrocket: `$persistentStore`
+ * - Quantumult X: `$prefs`
+ * - Worker: 内存缓存（非持久化）
+ * - Worker: in-memory cache (non-persistent)
+ * - Node.js: 由 Node.js ESM 入口注入持久化后端
+ * - Node.js: persistent backend injected by the Node.js ESM entry
+ *
+ * 支持路径键:
+ * Supports path key:
+ * - `@root.path.to.value`
+ *
+ * 与 Web Storage 的已知差异:
+ * Known differences from Web Storage:
+ * - 支持 `@key.path` 深路径读写（Web Storage 原生不支持）
+ * - Supports `@key.path` deep-path access (not native in Web Storage)
+ * - `removeItem/clear` 并非所有平台都可用
+ * - `removeItem/clear` are not available on every platform
+ * - 读取时会尝试 `JSON.parse`，写入对象会 `JSON.stringify`
+ * - Reads try `JSON.parse`, writes stringify objects
+ *
+ * @link https://developer.mozilla.org/en-US/docs/Web/API/Storage
+ * @link https://developer.mozilla.org/zh-CN/docs/Web/API/Storage
  */
 export class Storage {
 	/**
-	 * data
+	 * Worker / Node.js 环境下的内存数据缓存。
+	 * In-memory data cache for Worker / Node.js runtime.
 	 *
-	 * @static
-	 * @type {file}
+	 * @type {Record<string, any>|null}
 	 */
 	static data = null;
-	static dataFile = "box.dat";
+
 	/**
-	 * nameRegex
+	 * Node.js 持久化文件名。
+	 * Data file name used in Node.js.
 	 *
-	 * @static
-	 * @type {regexp}
+	 * @type {string}
+	 */
+	static dataFile = "box.dat";
+
+	/**
+	 * Node.js ESM 入口注入的存储后端。
+	 * Storage backend injected by the Node.js ESM entry.
+	 *
+	 * @type {{load: (dataFile: string) => Record<string, any>, write: (dataFile: string, data: Record<string, any>) => void}|null}
+	 */
+	static nodeBackend = null;
+
+	/**
+	 * `@key.path` 解析正则。
+	 * Regex for `@key.path` parsing.
+	 *
+	 * @type {RegExp}
 	 */
 	static #nameRegex = /^@(?<key>[^.]+)(?:\.(?<path>.*))?$/;
 
 	/**
-	 * getItem
+	 * 读取存储值。
+	 * Read value from persistent storage.
 	 *
-	 * @static
-	 * @param {string} keyName
-	 * @param {*} [defaultValue]
+	 * @param {string} keyName 键名或路径键 / Key or path key.
+	 * @param {*} [defaultValue=null] 默认值 / Default value when key is missing.
 	 * @returns {*}
 	 */
 	static getItem(keyName, defaultValue = null) {
@@ -46,7 +90,7 @@ export class Storage {
 				keyValue = _.get(value, path);
 				try {
 					keyValue = JSON.parse(keyValue);
-				} catch (e) {}
+				} catch {}
 				break;
 			}
 			default:
@@ -61,8 +105,12 @@ export class Storage {
 					case "Quantumult X":
 						keyValue = $prefs.valueForKey(keyName);
 						break;
+					case "Worker":
+						Storage.data = Storage.data ?? {};
+						keyValue = Storage.data[keyName];
+						break;
 					case "Node.js":
-						Storage.data = Storage.#loaddata(Storage.dataFile);
+						Storage.data = Storage.nodeBackend.load(Storage.dataFile);
 						keyValue = Storage.data?.[keyName];
 						break;
 					default:
@@ -71,7 +119,7 @@ export class Storage {
 				}
 				try {
 					keyValue = JSON.parse(keyValue);
-				} catch (e) {
+				} catch {
 					// do nothing
 				}
 				break;
@@ -80,11 +128,11 @@ export class Storage {
 	}
 
 	/**
-	 * setItem
+	 * 写入存储值。
+	 * Write value into persistent storage.
 	 *
-	 * @static
-	 * @param {string} keyName
-	 * @param {*} keyValue
+	 * @param {string} keyName 键名或路径键 / Key or path key.
+	 * @param {*} keyValue 写入值 / Value to store.
 	 * @returns {boolean}
 	 */
 	static setItem(keyName = new String(), keyValue = new String()) {
@@ -119,10 +167,15 @@ export class Storage {
 					case "Quantumult X":
 						result = $prefs.setValueForKey(keyValue, keyName);
 						break;
-					case "Node.js":
-						Storage.data = Storage.#loaddata(Storage.dataFile);
+					case "Worker":
+						Storage.data = Storage.data ?? {};
 						Storage.data[keyName] = keyValue;
-						Storage.#writedata(Storage.dataFile);
+						result = true;
+						break;
+					case "Node.js":
+						Storage.data = Storage.nodeBackend.load(Storage.dataFile);
+						Storage.data[keyName] = keyValue;
+						Storage.nodeBackend.write(Storage.dataFile, Storage.data);
 						result = true;
 						break;
 					default:
@@ -135,10 +188,16 @@ export class Storage {
 	}
 
 	/**
-	 * removeItem
+	 * 删除存储值。
+	 * Remove value from persistent storage.
 	 *
-	 * @static
-	 * @param {string} keyName
+	 * 平台说明:
+	 * Platform notes:
+	 * - Quantumult X: `$prefs.removeValueForKey`
+	 * - Surge: 通过 `$persistentStore.write(null, keyName)` 删除
+	 * - 其余平台当前返回 `false`
+	 *
+	 * @param {string} keyName 键名或路径键 / Key or path key.
 	 * @returns {boolean}
 	 */
 	static removeItem(keyName) {
@@ -149,13 +208,15 @@ export class Storage {
 				keyName = key;
 				let value = Storage.getItem(keyName);
 				if (typeof value !== "object") value = {};
-				keyValue = _.unset(value, path);
+				_.unset(value, path);
 				result = Storage.setItem(keyName, value);
 				break;
 			}
 			default:
 				switch ($app) {
 					case "Surge":
+						result = $persistentStore.write(null, keyName);
+						break;
 					case "Loon":
 					case "Stash":
 					case "Egern":
@@ -165,8 +226,17 @@ export class Storage {
 					case "Quantumult X":
 						result = $prefs.removeValueForKey(keyName);
 						break;
+					case "Worker":
+						Storage.data = Storage.data ?? {};
+						delete Storage.data[keyName];
+						result = true;
+						break;
 					case "Node.js":
-						result = false;
+						// result = false;
+						Storage.data = Storage.nodeBackend.load(Storage.dataFile);
+						delete Storage.data[keyName];
+						Storage.nodeBackend.write(Storage.dataFile, Storage.data);
+						result = true;
 						break;
 					default:
 						result = false;
@@ -178,9 +248,9 @@ export class Storage {
 	}
 
 	/**
-	 * clear
+	 * 清空存储。
+	 * Clear storage.
 	 *
-	 * @static
 	 * @returns {boolean}
 	 */
 	static clear() {
@@ -196,8 +266,16 @@ export class Storage {
 			case "Quantumult X":
 				result = $prefs.removeAllValues();
 				break;
+			case "Worker":
+				Storage.data = {};
+				result = true;
+				break;
 			case "Node.js":
-				result = false;
+				// result = false;
+				Storage.data = Storage.nodeBackend.load(Storage.dataFile);
+				Storage.data = {};
+				Storage.nodeBackend.write(Storage.dataFile, Storage.data);
+				result = true;
 				break;
 			default:
 				result = false;
@@ -205,53 +283,4 @@ export class Storage {
 		}
 		return result;
 	}
-
-	/**
-	 * #loaddata
-	 *
-	 * @param {string} dataFile
-	 * @returns {*}
-	 */
-	static #loaddata = dataFile => {
-		if ($app === "Node.js") {
-			this.fs = this.fs ? this.fs : require("node:fs");
-			this.path = this.path ? this.path : require("node:path");
-			const curDirDataFilePath = this.path.resolve(dataFile);
-			const rootDirDataFilePath = this.path.resolve(process.cwd(), dataFile);
-			const isCurDirDataFile = this.fs.existsSync(curDirDataFilePath);
-			const isRootDirDataFile = !isCurDirDataFile && this.fs.existsSync(rootDirDataFilePath);
-			if (isCurDirDataFile || isRootDirDataFile) {
-				const datPath = isCurDirDataFile ? curDirDataFilePath : rootDirDataFilePath;
-				try {
-					return JSON.parse(this.fs.readFileSync(datPath));
-				} catch (e) {
-					return {};
-				}
-			} else return {};
-		} else return {};
-	};
-
-	/**
-	 * #writedata
-	 *
-	 * @param {string} [dataFile=this.dataFile]
-	 */
-	static #writedata = (dataFile = this.dataFile) => {
-		if ($app === "Node.js") {
-			this.fs = this.fs ? this.fs : require("node:fs");
-			this.path = this.path ? this.path : require("node:path");
-			const curDirDataFilePath = this.path.resolve(dataFile);
-			const rootDirDataFilePath = this.path.resolve(process.cwd(), dataFile);
-			const isCurDirDataFile = this.fs.existsSync(curDirDataFilePath);
-			const isRootDirDataFile = !isCurDirDataFile && this.fs.existsSync(rootDirDataFilePath);
-			const jsondata = JSON.stringify(this.data);
-			if (isCurDirDataFile) {
-				this.fs.writeFileSync(curDirDataFilePath, jsondata);
-			} else if (isRootDirDataFile) {
-				this.fs.writeFileSync(rootDirDataFilePath, jsondata);
-			} else {
-				this.fs.writeFileSync(curDirDataFilePath, jsondata);
-			}
-		}
-	};
 }
